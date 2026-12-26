@@ -9,6 +9,7 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='24' fill='%23333'/%3E%3Ccircle cx='50' cy='50' r='22' fill='none' stroke='%23fff' stroke-width='8'/%3E%3C/svg%3E">
 <style>
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+html,body{overscroll-behavior-y:contain}
 body{font-family:system-ui,-apple-system,sans-serif;color:#222;background:#fff}
 .wrap{max-width:600px;margin:0 auto;min-height:100vh}
 [hidden]{display:none!important}
@@ -24,7 +25,7 @@ button:disabled{opacity:.4}
 .cell img{width:100%;height:100%;object-fit:cover;display:block}
 .cell span{position:absolute;top:4px;right:6px;color:#fff;font-size:12px;text-shadow:0 0 4px #000}
 #fab{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(20px + env(safe-area-inset-bottom));width:60px;height:60px;border-radius:50%;background:#222;color:#fff;font-size:32px;box-shadow:0 4px 14px #0004}
-.sheet{position:fixed;inset:0;background:#fff;overflow-y:auto;z-index:5}
+.sheet{position:fixed;inset:0;background:#fff;overflow-y:auto;overscroll-behavior:contain;z-index:5}
 .slides{display:flex;overflow-x:auto;scroll-snap-type:x mandatory;background:#f7f7f7;min-height:120px}
 .slides img{flex:0 0 100%;width:100%;max-height:70vh;object-fit:contain;scroll-snap-align:center}
 .body{padding:14px;display:flex;flex-direction:column;gap:12px}
@@ -34,7 +35,9 @@ textarea,input[type=date]{font:inherit;width:100%;border:1px solid #ddd;border-r
 textarea{min-height:140px;resize:vertical}
 .pick{display:block;border:2px dashed #ccc;border-radius:12px;padding:28px;text-align:center;color:#777}
 .previews{display:flex;gap:6px;overflow-x:auto}
-.previews img{width:90px;height:90px;object-fit:cover;border-radius:8px}
+.previews div{position:relative;flex:0 0 auto}
+.previews img{display:block;width:90px;height:90px;object-fit:cover;border-radius:8px}
+.previews button{position:absolute;top:4px;right:4px;width:28px;height:28px;padding:0;border-radius:50%;background:#000a;color:#fff;font-size:14px}
 #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:100px;background:#222;color:#fff;padding:10px 16px;border-radius:20px;font-size:14px;z-index:9;width:max-content;max-width:90vw}
 </style>
 </head>
@@ -95,6 +98,7 @@ const auth = getAuth(app);
 const db = initializeFirestore(app, {localCache: persistentLocalCache()});
 
 let user, posts = [], unsub, current, editing = null, picked = [], busy = false;
+let original = [], loaded = false, startText = '', startDate = '', draft = 0;
 const postsCol = () => collection(db, 'users', user.uid, 'posts');
 const postRef = id => doc(db, 'users', user.uid, 'posts', id);
 const photosCol = id => collection(db, 'users', user.uid, 'posts', id, 'photos');
@@ -163,22 +167,58 @@ const today = () => toDate(new Date());
 function toDate(d){ return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; }
 
 function openEdit(post){
-  editing = post; picked = [];
+  editing = post; picked = []; original = []; loaded = false; busy = false; leaving = false; draft++;
   history.pushState({s:'edit'}, '');
   $('editTitle').textContent = post ? '수정' : '새 기록';
   $('saveBtn').firstChild.textContent = post ? '저장' : '올리기';
+  $('saveBtn').disabled = false;
   $('pick').hidden = !!post;
   $('previews').textContent = ''; $('files').value = '';
-  $('text').value = post ? post.text : '';
-  $('date').value = post ? post.date : today();
+  $('text').value = startText = post ? post.text : '';
+  $('date').value = startDate = post ? post.date : today();
   $('edit').hidden = false;
+  if (post) loadPhotos(post, draft);
 }
+/* 수정할 때 기존 사진 불러오기. 전부 불러온 경우에만 사진을 뺄 수 있음 */
+async function loadPhotos(post, id){
+  try {
+    const snap = await getDocs(photosCol(post.id));
+    if (id !== draft) return;
+    if (snap.docs.length !== post.count) throw 0;
+    original = snap.docs.map(d => ({id:d.id, ...d.data()})).sort((a,b) => a.order - b.order);
+    picked = [...original]; loaded = true; showPreviews();
+  } catch { if (id === draft) toast('사진을 불러오지 못해 글과 날짜만 고칠 수 있어요', 5000); }
+}
+function showPreviews(){
+  const box = $('previews'); box.textContent = '';
+  picked.forEach(ph => {
+    const d = document.createElement('div'), i = new Image();
+    i.src = ph.thumb || ph.data; d.append(i);
+    if (!editing || picked.length > 1) {
+      const x = document.createElement('button');
+      x.textContent = '✕'; x.setAttribute('aria-label', '사진 빼기');
+      x.onclick = () => {
+        if (busy) return;
+        picked.splice(picked.indexOf(ph), 1); showPreviews();
+      };
+      d.append(x);
+    }
+    box.append(d);
+  });
+}
+const removed = () => loaded && picked.length < original.length;
+const dirty = () => $('text').value !== startText || $('date').value !== startDate || (editing ? removed() : picked.length > 0);
+const leaveOk = () => !dirty() || confirm(editing ? '고친 내용을 버릴까요?' : '그만 쓸까요? 쓰던 내용은 사라져요.');
+let leaving = false;
+function closeEdit(){ leaving = true; history.back(); }
 $('fab').onclick = () => openEdit(null);
 $('editBtn').onclick = () => openEdit(current);
-$('viewBack').onclick = $('editCancel').onclick = () => history.back();
+$('viewBack').onclick = () => history.back();
+$('editCancel').onclick = () => { if (leaveOk()) closeEdit(); };
 addEventListener('popstate', () => {
-  if (!$('edit').hidden) $('edit').hidden = true;
-  else $('view').hidden = true;
+  if ($('edit').hidden) { $('view').hidden = true; return; }
+  if (!leaving && !leaveOk()) { history.pushState({s:'edit'}, ''); return; }
+  leaving = false; draft++; $('edit').hidden = true;
 });
 
 /* 사진 촬영 날짜(EXIF) 읽기. 없으면 파일 날짜 */
@@ -215,21 +255,28 @@ async function prepare(file){
 }
 
 $('files').onchange = async e => {
-  const files = [...e.target.files].slice(0, 10);
+  const all = [...e.target.files], files = all.slice(0, 10);
   if (!files.length) return;
-  if (e.target.files.length > 10) toast('앞의 10장만 담았어요');
+  if (all.length > 10) toast('앞의 10장만 담았어요');
   busy = true; $('saveBtn').disabled = true;
-  picked = []; $('previews').textContent = '';
+  picked = []; showPreviews();
+  e.target.value = '';
+  const id = draft;
   try {
     $('date').value = await takenDate(files[0]);
     for (const f of files) {
       const ph = await prepare(f);
-      picked.push(ph);
-      const i = new Image(); i.src = ph.thumb; $('previews').append(i);
+      if (id !== draft) return;
+      picked.push(ph); showPreviews();
     }
   } catch { toast('열 수 없는 사진이 있어요. 다른 사진을 골라주세요', 5000); }
   busy = false; $('saveBtn').disabled = false;
 };
+
+async function thumbOf(data){
+  const bmp = await createImageBitmap(await (await fetch(data)).blob());
+  const t = shrink(bmp, 300, .7, true); bmp.close(); return t;
+}
 
 $('saveBtn').onclick = async () => {
   if (busy) return;
@@ -239,7 +286,18 @@ $('saveBtn').onclick = async () => {
   const fields = {text: $('text').value.trim(), date: $('date').value || today()};
   try {
     if (editing) {
-      await updateDoc(postRef(editing.id), fields);
+      if (removed()) {
+        const batch = writeBatch(db), col = photosCol(editing.id);
+        const thumb = await thumbOf(picked[0].data);
+        picked.forEach((ph, i) => batch.set(doc(col, String(i)), {data: ph.data, order: i}));
+        original.filter(o => +o.id >= picked.length).forEach(o => batch.delete(doc(col, o.id)));
+        Object.assign(fields, {thumb, count: picked.length});
+        batch.update(postRef(editing.id), fields);
+        await batch.commit();
+        const slides = $('slides'); slides.textContent = '';
+        picked.forEach(ph => { const i = new Image(); i.src = ph.data; slides.append(i); });
+        slides.scrollLeft = 0;
+      } else await updateDoc(postRef(editing.id), fields);
       Object.assign(current, fields); fillView();
     } else {
       const ref = doc(postsCol()), batch = writeBatch(db);
@@ -248,8 +306,8 @@ $('saveBtn').onclick = async () => {
       await batch.commit();
     }
     toast('저장했어요');
-    history.back();
-  } catch (e) { toast('저장 실패: ' + e.code, 6000); }
+    if (!$('edit').hidden) closeEdit();
+  } catch (e) { toast('저장 실패: ' + (e.code || e.message), 6000); }
   busy = false; $('saveBtn').disabled = false;
 };
 
