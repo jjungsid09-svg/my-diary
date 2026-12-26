@@ -23,7 +23,7 @@ button:disabled{opacity:.4}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:2px}
 .cell{position:relative;aspect-ratio:1;padding:0;background:#f2f2f2}
 .cell img{width:100%;height:100%;object-fit:cover;display:block}
-.cell span{position:absolute;top:4px;right:6px;color:#fff;font-size:12px;text-shadow:0 0 4px #000}
+.cell .count{position:absolute;top:4px;right:6px;color:#fff;font-size:12px;text-shadow:0 0 4px #000}
 #fab{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(20px + env(safe-area-inset-bottom));width:60px;height:60px;border-radius:50%;background:#222;color:#fff;font-size:32px;box-shadow:0 4px 14px #0004}
 .sheet{position:fixed;inset:0;background:#fff;overflow-y:auto;overscroll-behavior:contain;z-index:5}
 .slides{display:flex;overflow-x:auto;scroll-snap-type:x mandatory;background:#f7f7f7;min-height:120px}
@@ -38,6 +38,13 @@ textarea{min-height:140px;resize:vertical}
 .previews div{position:relative;flex:0 0 auto}
 .previews img{display:block;width:90px;height:90px;object-fit:cover;border-radius:8px}
 .previews button{position:absolute;top:4px;right:4px;width:28px;height:28px;padding:0;border-radius:50%;background:#000a;color:#fff;font-size:14px}
+.who{position:absolute;left:4px;bottom:4px;background:#000a;color:#fff;font-size:11px;padding:2px 6px;border-radius:8px}
+.comments{border-top:1px solid #eee;padding:14px;display:flex;flex-direction:column;gap:10px}
+.comment{display:flex;gap:8px;align-items:flex-start;line-height:1.5}
+.comment p{flex:1;white-space:pre-wrap;word-break:break-word}
+.comment button{color:#999;padding:0 6px}
+.write{display:flex;gap:8px}
+.write input{flex:1;min-width:0;font:inherit;border:1px solid #ddd;border-radius:10px;padding:10px 12px}
 #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:100px;background:#222;color:#fff;padding:10px 16px;border-radius:20px;font-size:14px;z-index:9;width:max-content;max-width:90vw}
 </style>
 </head>
@@ -45,12 +52,12 @@ textarea{min-height:140px;resize:vertical}
 <div class="wrap">
   <section id="login" class="center" hidden>
     <h1>나의 기록</h1>
-    <p>나만 보는 사진 일기</p>
+    <p>둘만 보는 사진 일기</p>
     <button class="primary" id="loginBtn">구글로 로그인</button>
   </section>
 
   <section id="home" hidden>
-    <header><h1>나의 기록</h1><button id="logoutBtn">로그아웃</button></header>
+    <header><h1>나의 기록</h1><div><button id="inviteBtn" hidden>초대</button><button id="logoutBtn">로그아웃</button></div></header>
     <p id="empty" class="center" hidden>아직 기록이 없어요.<br>아래 + 를 눌러 첫 사진을 올려보세요.</p>
     <div id="feed" style="padding-bottom:100px"></div>
     <button id="fab" aria-label="새 기록">+</button>
@@ -58,9 +65,12 @@ textarea{min-height:140px;resize:vertical}
 </div>
 
 <div id="view" class="sheet" hidden><div class="wrap">
-  <header><button id="viewBack">← 뒤로</button><div><button id="editBtn">수정</button><button id="delBtn">삭제</button></div></header>
+  <header><button id="viewBack">← 뒤로</button><div id="mine"><button id="editBtn">수정</button><button id="delBtn">삭제</button></div></header>
   <div class="slides" id="slides"></div>
   <div class="body"><div class="date" id="viewDate"></div><div class="text" id="viewText"></div></div>
+  <div class="comments"><div id="comments"></div>
+    <form class="write" id="commentForm"><input id="commentText" placeholder="댓글 달기" maxlength="500" autocomplete="off"><button class="primary" id="commentBtn">등록</button></form>
+  </div>
 </div></div>
 
 <div id="edit" class="sheet" hidden><div class="wrap">
@@ -88,6 +98,10 @@ const firebaseConfig = {
 
 const $ = id => document.getElementById(id);
 let toastTimer;
+/* 이 기록장의 주인. 함께 쓰는 사람도 같은 곳에 씀 (누가 들어올 수 있는지는 Firebase 규칙이 정함) */
+const OWNER = 'EqDbp3E8SxSJCX8DvZsLDXj4eak2';
+const by = p => p.by || OWNER;
+const whoName = uid => uid === user.uid ? '나' : uid === OWNER ? '아내' : '남편';
 function toast(msg, ms = 3000){
   $('toast').textContent = msg; $('toast').hidden = false;
   clearTimeout(toastTimer); toastTimer = setTimeout(()=>$('toast').hidden = true, ms);
@@ -99,9 +113,24 @@ const db = initializeFirestore(app, {localCache: persistentLocalCache()});
 
 let user, posts = [], unsub, current, editing = null, picked = [], busy = false;
 let original = [], loaded = false, startText = '', startDate = '', draft = 0;
-const postsCol = () => collection(db, 'users', user.uid, 'posts');
-const postRef = id => doc(db, 'users', user.uid, 'posts', id);
-const photosCol = id => collection(db, 'users', user.uid, 'posts', id, 'photos');
+const postsCol = () => collection(db, 'users', OWNER, 'posts');
+const postRef = id => doc(db, 'users', OWNER, 'posts', id);
+const photosCol = id => collection(db, 'users', OWNER, 'posts', id, 'photos');
+const commentsCol = id => collection(db, 'users', OWNER, 'posts', id, 'comments');
+let unsubComments;
+function stopComments(){ if (unsubComments) unsubComments(); unsubComments = null; }
+
+/* 카카오톡 안에서는 구글 로그인이 막혀서 기본 브라우저로 넘김 */
+if (/KAKAOTALK/i.test(navigator.userAgent)) location.href = 'kakaotalk://web/openExternal?url=' + encodeURIComponent(location.href);
+
+$('inviteBtn').onclick = async () => {
+  const url = location.origin + location.pathname;
+  const text = '우리 둘만 보는 기록장이야. 링크를 열고 구글로 로그인해 줘.';
+  try {
+    if (navigator.share) await navigator.share({title:'나의 기록', text, url});
+    else { await navigator.clipboard.writeText(url); toast('주소를 복사했어요'); }
+  } catch (e) { if (e.name !== 'AbortError') toast('보내지 못했어요'); }
+};
 
 $('loginBtn').onclick = () => signInWithPopup(auth, new GoogleAuthProvider())
   .catch(e => toast('로그인 실패: ' + e.code, 6000));
@@ -110,6 +139,8 @@ $('logoutBtn').onclick = () => confirm('로그아웃할까요?') && signOut(auth
 onAuthStateChanged(auth, u => {
   user = u;
   if (unsub) unsub();
+  stopComments();
+  $('inviteBtn').hidden = u?.uid !== OWNER;
   $('login').hidden = !!u; $('home').hidden = !u;
   $('view').hidden = $('edit').hidden = true;
   posts = []; render();
@@ -117,7 +148,10 @@ onAuthStateChanged(auth, u => {
     posts = snap.docs.map(d => ({id:d.id, ...d.data()}))
       .sort((a,b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt);
     render();
-  }, e => toast('불러오기 실패: ' + e.code, 6000));
+  }, e => {
+    if (e.code === 'permission-denied') { signOut(auth); toast('초대받은 계정으로만 들어올 수 있어요', 6000); }
+    else toast('불러오기 실패: ' + e.code, 6000);
+  });
 });
 
 function render(){
@@ -136,8 +170,9 @@ function render(){
     const b = document.createElement('button'); b.className = 'cell';
     const img = new Image(); img.src = p.thumb; img.alt = p.date;
     b.append(img);
-    if (p.count > 1) { const s = document.createElement('span'); s.textContent = '❐ ' + p.count; b.append(s); }
+    if (p.count > 1) { const s = document.createElement('span'); s.className = 'count'; s.textContent = '❐ ' + p.count; b.append(s); }
     b.onclick = () => openView(p);
+    if (by(p) !== user.uid) { const w = document.createElement('span'); w.className = 'who'; w.textContent = whoName(by(p)); b.append(w); }
     grid.append(b);
   }
 }
@@ -146,7 +181,8 @@ async function openView(p){
   current = p;
   history.pushState({s:'view'}, '');
   $('view').hidden = false; $('view').scrollTop = 0;
-  fillView();
+  $('mine').hidden = by(p) !== user.uid;
+  fillView(); watchComments(p.id);
   const slides = $('slides'); slides.textContent = '';
   const first = new Image(); first.src = p.thumb; slides.append(first);
   try {
@@ -159,9 +195,48 @@ async function openView(p){
 }
 function fillView(){
   const d = new Date(current.date + 'T00:00:00');
-  $('viewDate').textContent = d.toLocaleDateString('ko-KR', {year:'numeric',month:'long',day:'numeric',weekday:'short'});
+  $('viewDate').textContent = whoName(by(current)) + ' · ' + d.toLocaleDateString('ko-KR', {year:'numeric',month:'long',day:'numeric',weekday:'short'});
   $('viewText').textContent = current.text;
 }
+
+function watchComments(id){
+  stopComments();
+  const box = $('comments'); box.textContent = ''; $('commentText').value = '';
+  unsubComments = onSnapshot(query(commentsCol(id), orderBy('createdAt')), snap => {
+    box.textContent = '';
+    snap.docs.map(d => ({id:d.id, ...d.data()})).sort((a,b) => a.createdAt - b.createdAt).forEach(c => {
+      const row = document.createElement('div'); row.className = 'comment';
+      const name = document.createElement('b'); name.textContent = whoName(c.by);
+      const text = document.createElement('p'); text.textContent = c.text;
+      row.append(name, text);
+      if (c.by === user.uid) {
+        const x = document.createElement('button');
+        x.textContent = '✕'; x.setAttribute('aria-label', '댓글 삭제');
+        x.onclick = async () => {
+          if (!confirm('댓글을 삭제할까요?')) return;
+          try { const batch = writeBatch(db); batch.delete(doc(commentsCol(id), c.id)); await batch.commit(); }
+          catch (e) { toast('삭제 실패: ' + e.code, 6000); }
+        };
+        row.append(x);
+      }
+      box.append(row);
+    });
+  }, () => toast('댓글을 불러오지 못했어요'));
+}
+$('commentForm').onsubmit = async e => {
+  e.preventDefault();
+  const text = $('commentText').value.trim();
+  if (!text) return;
+  if (!navigator.onLine) return toast('인터넷 연결을 확인해 주세요');
+  $('commentBtn').disabled = true;
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(commentsCol(current.id)), {text, by: user.uid, createdAt: Date.now()});
+    await batch.commit();
+    $('commentText').value = '';
+  } catch (err) { toast('댓글 저장 실패: ' + err.code, 6000); }
+  $('commentBtn').disabled = false;
+};
 
 const today = () => toDate(new Date());
 function toDate(d){ return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; }
@@ -216,7 +291,7 @@ $('editBtn').onclick = () => openEdit(current);
 $('viewBack').onclick = () => history.back();
 $('editCancel').onclick = () => { if (leaveOk()) closeEdit(); };
 addEventListener('popstate', () => {
-  if ($('edit').hidden) { $('view').hidden = true; return; }
+  if ($('edit').hidden) { $('view').hidden = true; stopComments(); return; }
   if (!leaving && !leaveOk()) { history.pushState({s:'edit'}, ''); return; }
   leaving = false; draft++; $('edit').hidden = true;
 });
@@ -301,7 +376,7 @@ $('saveBtn').onclick = async () => {
       Object.assign(current, fields); fillView();
     } else {
       const ref = doc(postsCol()), batch = writeBatch(db);
-      batch.set(ref, {...fields, thumb: picked[0].thumb, count: picked.length, createdAt: Date.now()});
+      batch.set(ref, {...fields, by: user.uid, thumb: picked[0].thumb, count: picked.length, createdAt: Date.now()});
       picked.forEach((ph, i) => batch.set(doc(photosCol(ref.id), String(i)), {data: ph.data, order: i}));
       await batch.commit();
     }
@@ -314,8 +389,10 @@ $('saveBtn').onclick = async () => {
 $('delBtn').onclick = async () => {
   if (!confirm('이 기록을 삭제할까요? 되돌릴 수 없어요.')) return;
   try {
-    const snap = await getDocs(photosCol(current.id)), batch = writeBatch(db);
+    const snap = await getDocs(photosCol(current.id)), talk = await getDocs(commentsCol(current.id)), batch = writeBatch(db);
+    stopComments();
     snap.forEach(d => batch.delete(d.ref));
+    talk.forEach(d => batch.delete(d.ref));
     batch.delete(postRef(current.id));
     await batch.commit();
     history.back();
