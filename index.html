@@ -45,6 +45,13 @@ textarea{min-height:140px;resize:vertical}
 .comment button{color:#999;padding:0 6px}
 .write{display:flex;gap:8px}
 .write input{flex:1;min-width:0;font:inherit;border:1px solid #ddd;border-radius:10px;padding:10px 12px}
+.tabs{display:flex;gap:6px;padding:10px 14px 0}
+.tabs button{border:1px solid #ddd;border-radius:16px;padding:4px 14px;font-size:14px}
+.tabs button.on{background:#222;border-color:#222;color:#fff}
+.cell .new{position:absolute;top:4px;left:4px;background:#e53935;color:#fff;font-size:11px;font-weight:700;padding:1px 6px;border-radius:8px}
+.cell .lock{position:absolute;right:4px;bottom:4px;font-size:13px}
+.check{display:flex;align-items:center;gap:8px}
+.check input{width:20px;height:20px;accent-color:#222}
 #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:100px;background:#222;color:#fff;padding:10px 16px;border-radius:20px;font-size:14px;z-index:9;width:max-content;max-width:90vw}
 </style>
 </head>
@@ -58,6 +65,7 @@ textarea{min-height:140px;resize:vertical}
 
   <section id="home" hidden>
     <header><h1>나의 기록</h1><div><button id="inviteBtn" hidden>초대</button><button id="logoutBtn">로그아웃</button></div></header>
+    <div class="tabs"><button id="allTab" class="on">전체</button><button id="mineTab">내 글</button></div>
     <p id="empty" class="center" hidden>아직 기록이 없어요.<br>아래 + 를 눌러 첫 사진을 올려보세요.</p>
     <div id="feed" style="padding-bottom:100px"></div>
     <button id="fab" aria-label="새 기록">+</button>
@@ -68,7 +76,7 @@ textarea{min-height:140px;resize:vertical}
   <header><button id="viewBack">← 뒤로</button><div id="mine"><button id="editBtn">수정</button><button id="delBtn">삭제</button></div></header>
   <div class="slides" id="slides"></div>
   <div class="body"><div class="date" id="viewDate"></div><div class="text" id="viewText"></div></div>
-  <div class="comments"><div id="comments"></div>
+  <div class="comments" id="talk"><div id="comments"></div>
     <form class="write" id="commentForm"><input id="commentText" placeholder="댓글 달기" maxlength="500" autocomplete="off"><button class="primary" id="commentBtn">등록</button></form>
   </div>
 </div></div>
@@ -80,6 +88,7 @@ textarea{min-height:140px;resize:vertical}
     <div class="previews" id="previews"></div>
     <textarea id="text" placeholder="그날의 이야기 (안 써도 돼요)" maxlength="5000"></textarea>
     <input type="date" id="date" aria-label="날짜">
+    <label class="check"><input type="checkbox" id="priv">🔒 나만 보기</label>
   </div>
 </div></div>
 <div id="toast" hidden></div>
@@ -111,11 +120,13 @@ const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = initializeFirestore(app, {localCache: persistentLocalCache()});
 
-let user, posts = [], unsub, current, editing = null, picked = [], busy = false;
+let user, posts = [], unsub, unsubPriv, shared = [], mine = [], onlyMine = false, seen, current, editing = null, picked = [], busy = false;
 let original = [], loaded = false, startText = '', startDate = '', draft = 0;
-const postsCol = () => collection(db, 'users', OWNER, 'posts');
-const postRef = id => doc(db, 'users', OWNER, 'posts', id);
-const photosCol = id => collection(db, 'users', OWNER, 'posts', id, 'photos');
+/* 함께 보는 글은 users/주인/posts, 나만 보기 글은 users/나/private 에 저장 */
+const listCol = priv => collection(db, 'users', priv ? user.uid : OWNER, priv ? 'private' : 'posts');
+const postsCol = () => listCol(false);
+const postRef = (id, priv) => doc(db, 'users', priv ? user.uid : OWNER, priv ? 'private' : 'posts', id);
+const photosCol = (id, priv) => collection(db, 'users', priv ? user.uid : OWNER, priv ? 'private' : 'posts', id, 'photos');
 const commentsCol = id => collection(db, 'users', OWNER, 'posts', id, 'comments');
 let unsubComments;
 function stopComments(){ if (unsubComments) unsubComments(); unsubComments = null; }
@@ -139,26 +150,56 @@ $('logoutBtn').onclick = () => confirm('로그아웃할까요?') && signOut(auth
 onAuthStateChanged(auth, u => {
   user = u;
   if (unsub) unsub();
+  if (unsubPriv) unsubPriv();
+  unsub = unsubPriv = null;
   stopComments();
   $('inviteBtn').hidden = u?.uid !== OWNER;
   $('login').hidden = !!u; $('home').hidden = !u;
   $('view').hidden = $('edit').hidden = true;
-  posts = []; render();
-  if (u) unsub = onSnapshot(query(postsCol(), orderBy('date','desc')), snap => {
-    posts = snap.docs.map(d => ({id:d.id, ...d.data()}))
-      .sort((a,b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt);
-    render();
-  }, e => {
+  shared = []; mine = []; posts = []; setTab(false);
+  if (!u) return;
+  loadSeen();
+  const list = snap => snap.docs.map(d => ({id:d.id, ...d.data()}));
+  const fail = e => {
     if (e.code === 'permission-denied') { signOut(auth); toast('초대받은 계정으로만 들어올 수 있어요', 6000); }
     else toast('불러오기 실패: ' + e.code, 6000);
-  });
+  };
+  unsub = onSnapshot(query(postsCol(), orderBy('date','desc')), snap => { shared = list(snap); merge(); }, fail);
+  unsubPriv = onSnapshot(query(listCol(true), orderBy('date','desc')), snap => {
+    mine = list(snap).map(p => ({...p, priv:true})); merge();
+  }, fail);
 });
+function merge(){
+  const ids = new Set(shared.map(p => p.id));
+  posts = [...shared, ...mine.filter(p => !ids.has(p.id))]
+    .sort((a,b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt);
+  render();
+}
+function setTab(v){
+  onlyMine = v;
+  $('mineTab').className = v ? 'on' : ''; $('allTab').className = v ? '' : 'on';
+  if (user) render(); else $('feed').textContent = '';
+}
+$('allTab').onclick = () => setTab(false);
+$('mineTab').onclick = () => setTab(true);
+
+/* 새 글·댓글 표시(N). 확인한 시각은 이 기기에만 저장 */
+function loadSeen(){
+  try { seen = JSON.parse(localStorage.getItem('seen-' + user.uid)); } catch { seen = null; }
+  if (!seen) { seen = {base: Date.now(), ids: {}}; saveSeen(); }
+}
+function saveSeen(){ try { localStorage.setItem('seen-' + user.uid, JSON.stringify(seen)); } catch {} }
+const activity = p => Math.max(by(p) !== user.uid ? p.createdAt : 0,
+  p.lastCommentBy && p.lastCommentBy !== user.uid ? p.lastCommentAt : 0);
+const isNew = p => !p.priv && activity(p) > (seen.ids[p.id] ?? seen.base);
+function markSeen(p){ seen.ids[p.id] = Math.max(Date.now(), activity(p)); saveSeen(); }
 
 function render(){
   const feed = $('feed'); feed.textContent = '';
-  $('empty').hidden = posts.length > 0;
+  const shown = onlyMine ? posts.filter(p => by(p) === user.uid) : posts;
+  $('empty').hidden = shown.length > 0;
   let month, grid;
-  for (const p of posts) {
+  for (const p of shown) {
     const m = p.date.slice(0,7);
     if (m !== month) {
       month = m;
@@ -173,6 +214,8 @@ function render(){
     if (p.count > 1) { const s = document.createElement('span'); s.className = 'count'; s.textContent = '❐ ' + p.count; b.append(s); }
     b.onclick = () => openView(p);
     if (by(p) !== user.uid) { const w = document.createElement('span'); w.className = 'who'; w.textContent = whoName(by(p)); b.append(w); }
+    if (isNew(p)) { const n = document.createElement('span'); n.className = 'new'; n.textContent = 'N'; b.append(n); }
+    if (p.priv) { const l = document.createElement('span'); l.className = 'lock'; l.textContent = '🔒'; b.append(l); }
     grid.append(b);
   }
 }
@@ -182,11 +225,12 @@ async function openView(p){
   history.pushState({s:'view'}, '');
   $('view').hidden = false; $('view').scrollTop = 0;
   $('mine').hidden = by(p) !== user.uid;
-  fillView(); watchComments(p.id);
+  markSeen(p);
+  fillView(); showTalk();
   const slides = $('slides'); slides.textContent = '';
   const first = new Image(); first.src = p.thumb; slides.append(first);
   try {
-    const snap = await getDocs(photosCol(p.id));
+    const snap = await getDocs(photosCol(p.id, p.priv));
     if (current.id !== p.id || snap.empty) return;
     slides.textContent = '';
     snap.docs.map(d => d.data()).sort((a,b) => a.order - b.order)
@@ -195,10 +239,15 @@ async function openView(p){
 }
 function fillView(){
   const d = new Date(current.date + 'T00:00:00');
-  $('viewDate').textContent = whoName(by(current)) + ' · ' + d.toLocaleDateString('ko-KR', {year:'numeric',month:'long',day:'numeric',weekday:'short'});
+  $('viewDate').textContent = (current.priv ? '🔒 ' : '') + whoName(by(current)) + ' · ' + d.toLocaleDateString('ko-KR', {year:'numeric',month:'long',day:'numeric',weekday:'short'});
   $('viewText').textContent = current.text;
 }
 
+function showTalk(){
+  $('talk').hidden = !!current.priv;
+  if (current.priv) { stopComments(); $('comments').textContent = ''; }
+  else watchComments(current.id);
+}
 function watchComments(id){
   stopComments();
   const box = $('comments'); box.textContent = ''; $('commentText').value = '';
@@ -231,7 +280,9 @@ $('commentForm').onsubmit = async e => {
   $('commentBtn').disabled = true;
   try {
     const batch = writeBatch(db);
-    batch.set(doc(commentsCol(current.id)), {text, by: user.uid, createdAt: Date.now()});
+    const now = Date.now();
+    batch.set(doc(commentsCol(current.id)), {text, by: user.uid, createdAt: now});
+    batch.update(postRef(current.id), {lastCommentAt: now, lastCommentBy: user.uid});
     await batch.commit();
     $('commentText').value = '';
   } catch (err) { toast('댓글 저장 실패: ' + err.code, 6000); }
@@ -248,6 +299,7 @@ function openEdit(post){
   $('saveBtn').firstChild.textContent = post ? '저장' : '올리기';
   $('saveBtn').disabled = false;
   $('pick').hidden = !!post;
+  $('priv').checked = !!post?.priv;
   $('previews').textContent = ''; $('files').value = '';
   $('text').value = startText = post ? post.text : '';
   $('date').value = startDate = post ? post.date : today();
@@ -257,12 +309,12 @@ function openEdit(post){
 /* 수정할 때 기존 사진 불러오기. 전부 불러온 경우에만 사진을 뺄 수 있음 */
 async function loadPhotos(post, id){
   try {
-    const snap = await getDocs(photosCol(post.id));
+    const snap = await getDocs(photosCol(post.id, post.priv));
     if (id !== draft) return;
     if (snap.docs.length !== post.count) throw 0;
     original = snap.docs.map(d => ({id:d.id, ...d.data()})).sort((a,b) => a.order - b.order);
-    picked = [...original]; loaded = true; showPreviews();
-  } catch { if (id === draft) toast('사진을 불러오지 못해 글과 날짜만 고칠 수 있어요', 5000); }
+    picked = [...original]; loaded = true; $('pick').hidden = false; showPreviews();
+  } catch { if (id === draft) toast('사진을 불러오지 못해 사진과 나만 보기는 바꿀 수 없어요', 5000); }
 }
 function showPreviews(){
   const box = $('previews'); box.textContent = '';
@@ -281,8 +333,9 @@ function showPreviews(){
     box.append(d);
   });
 }
-const removed = () => loaded && picked.length < original.length;
-const dirty = () => $('text').value !== startText || $('date').value !== startDate || (editing ? removed() : picked.length > 0);
+const changed = () => loaded && (picked.length !== original.length || picked.some((ph, i) => ph !== original[i]));
+const dirty = () => $('text').value !== startText || $('date').value !== startDate ||
+  (editing ? changed() || $('priv').checked !== !!editing.priv : picked.length > 0);
 const leaveOk = () => !dirty() || confirm(editing ? '고친 내용을 버릴까요?' : '그만 쓸까요? 쓰던 내용은 사라져요.');
 let leaving = false;
 function closeEdit(){ leaving = true; history.back(); }
@@ -291,7 +344,7 @@ $('editBtn').onclick = () => openEdit(current);
 $('viewBack').onclick = () => history.back();
 $('editCancel').onclick = () => { if (leaveOk()) closeEdit(); };
 addEventListener('popstate', () => {
-  if ($('edit').hidden) { $('view').hidden = true; stopComments(); return; }
+  if ($('edit').hidden) { $('view').hidden = true; stopComments(); render(); return; }
   if (!leaving && !leaveOk()) { history.pushState({s:'edit'}, ''); return; }
   leaving = false; draft++; $('edit').hidden = true;
 });
@@ -330,15 +383,15 @@ async function prepare(file){
 }
 
 $('files').onchange = async e => {
-  const all = [...e.target.files], files = all.slice(0, 10);
-  if (!files.length) return;
-  if (all.length > 10) toast('앞의 10장만 담았어요');
-  busy = true; $('saveBtn').disabled = true;
-  picked = []; showPreviews();
+  const all = [...e.target.files], room = 10 - picked.length, files = all.slice(0, room);
   e.target.value = '';
+  if (!all.length) return;
+  if (all.length > room) toast('사진은 모두 10장까지 담을 수 있어요');
+  if (!files.length) return;
+  busy = true; $('saveBtn').disabled = true;
   const id = draft;
   try {
-    $('date').value = await takenDate(files[0]);
+    if (!editing && !picked.length) $('date').value = await takenDate(files[0]);
     for (const f of files) {
       const ph = await prepare(f);
       if (id !== draft) return;
@@ -356,29 +409,38 @@ async function thumbOf(data){
 $('saveBtn').onclick = async () => {
   if (busy) return;
   if (!editing && !picked.length) return toast('사진을 골라주세요');
+  const priv = $('priv').checked, moving = editing && priv !== !!editing.priv;
+  if (moving && !loaded) return toast('사진을 다 불러온 뒤에 바꿀 수 있어요');
   if (!navigator.onLine) return toast('인터넷 연결을 확인해 주세요');
   busy = true; $('saveBtn').disabled = true; toast('저장 중…', 60000);
   const fields = {text: $('text').value.trim(), date: $('date').value || today()};
+  const putPhotos = (batch, id) => picked.forEach((ph, i) =>
+    batch.set(doc(photosCol(id, priv), String(i)), {data: ph.data, order: i}));
   try {
-    if (editing) {
-      if (removed()) {
-        const batch = writeBatch(db), col = photosCol(editing.id);
-        const thumb = await thumbOf(picked[0].data);
-        picked.forEach((ph, i) => batch.set(doc(col, String(i)), {data: ph.data, order: i}));
-        original.filter(o => +o.id >= picked.length).forEach(o => batch.delete(doc(col, o.id)));
-        Object.assign(fields, {thumb, count: picked.length});
-        batch.update(postRef(editing.id), fields);
-        await batch.commit();
-        const slides = $('slides'); slides.textContent = '';
-        picked.forEach(ph => { const i = new Image(); i.src = ph.data; slides.append(i); });
-        slides.scrollLeft = 0;
-      } else await updateDoc(postRef(editing.id), fields);
-      Object.assign(current, fields); fillView();
-    } else {
-      const ref = doc(postsCol()), batch = writeBatch(db);
+    if (!editing) {
+      const ref = doc(listCol(priv)), batch = writeBatch(db);
       batch.set(ref, {...fields, by: user.uid, thumb: picked[0].thumb, count: picked.length, createdAt: Date.now()});
-      picked.forEach((ph, i) => batch.set(doc(photosCol(ref.id), String(i)), {data: ph.data, order: i}));
+      putPhotos(batch, ref.id);
       await batch.commit();
+    } else if (moving || changed()) {
+      const id = editing.id, batch = writeBatch(db);
+      if (changed()) Object.assign(fields, {thumb: picked[0].thumb || await thumbOf(picked[0].data), count: picked.length});
+      putPhotos(batch, id);
+      original.filter(o => moving || +o.id >= picked.length)
+        .forEach(o => batch.delete(doc(photosCol(id, editing.priv), o.id)));
+      if (moving) {
+        const {id: _, priv: __, ...old} = editing;
+        batch.set(postRef(id, priv), {...old, by: by(editing), ...fields});
+        batch.delete(postRef(id, editing.priv));
+      } else batch.update(postRef(id, priv), fields);
+      await batch.commit();
+      Object.assign(current, fields, {priv}); fillView(); showTalk();
+      const slides = $('slides'); slides.textContent = '';
+      picked.forEach(ph => { const i = new Image(); i.src = ph.data; slides.append(i); });
+      slides.scrollLeft = 0;
+    } else {
+      await updateDoc(postRef(editing.id, priv), fields);
+      Object.assign(current, fields); fillView();
     }
     toast('저장했어요');
     if (!$('edit').hidden) closeEdit();
@@ -389,11 +451,12 @@ $('saveBtn').onclick = async () => {
 $('delBtn').onclick = async () => {
   if (!confirm('이 기록을 삭제할까요? 되돌릴 수 없어요.')) return;
   try {
-    const snap = await getDocs(photosCol(current.id)), talk = await getDocs(commentsCol(current.id)), batch = writeBatch(db);
+    const priv = current.priv, snap = await getDocs(photosCol(current.id, priv));
+    const talk = priv ? [] : await getDocs(commentsCol(current.id)), batch = writeBatch(db);
     stopComments();
     snap.forEach(d => batch.delete(d.ref));
     talk.forEach(d => batch.delete(d.ref));
-    batch.delete(postRef(current.id));
+    batch.delete(postRef(current.id, priv));
     await batch.commit();
     history.back();
   } catch (e) { toast('삭제 실패: ' + e.code, 6000); }
