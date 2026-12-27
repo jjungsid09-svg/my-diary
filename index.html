@@ -375,7 +375,7 @@ function shrink(bmp, max, q, square){
 
 async function prepare(file){
   const bmp = await createImageBitmap(file, {imageOrientation:'from-image'});
-  let max = 1440, q = .8, data = shrink(bmp, max, q);
+  let max = 1080, q = .8, data = shrink(bmp, max, q);
   while (data.length > 700000) { max = Math.round(max*.85); q = .75; data = shrink(bmp, max, q); }
   const thumb = shrink(bmp, 300, .7, true);
   bmp.close();
